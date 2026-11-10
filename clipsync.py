@@ -486,7 +486,9 @@ class WindowsClipboard:
         self.gdip = None
 
     def _open(self):
-        for _ in range(20):  # another program may briefly hold the clipboard
+        # Another program (Office, Snipping Tool, clipboard history, ...) may
+        # hold the clipboard for a while; give it up to ~3 seconds.
+        for _ in range(60):
             if self.u32.OpenClipboard(None):
                 return True
             time.sleep(0.05)
@@ -1157,7 +1159,9 @@ def install():
         content = ("[Desktop Entry]\nType=Application\nName=clipsync\n"
                    f'Exec="{sys.executable}" "{script}"\n'
                    "X-GNOME-Autostart-enabled=true\nNoDisplay=true\n")
-    with open(path, "w", encoding="utf-8") as f:
+    # Windows Script Host reads UTF-16 (with BOM) or the ANSI code page, not
+    # UTF-8, so paths with characters like é would break in a UTF-8 .vbs.
+    with open(path, "w", encoding="utf-16" if IS_WINDOWS else "utf-8") as f:
         f.write(content)
     print(f"Autostart installed: {path}")
     print("Start it manually now, or log out and back in.")
