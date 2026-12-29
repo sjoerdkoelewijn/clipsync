@@ -18,6 +18,7 @@ Usage:
 """
 
 import argparse
+import atexit
 import getpass
 import hashlib
 import hmac
@@ -484,15 +485,88 @@ class WindowsClipboard:
         self.cf_effect = u.RegisterClipboardFormatW("Preferred DropEffect")
         self.seq = None
         self.gdip = None
+        self.hwnd = self._create_owner_window()
+
+    def _create_owner_window(self):
+        """Create a hidden message-only window to own the clipboard.
+
+        With OpenClipboard(NULL), EmptyClipboard leaves the clipboard without an
+        owner and SetClipboardData may fail: the item then shows up in the
+        history but there is nothing to paste. The window gets its own thread
+        with a message loop, so programs that send it clipboard messages
+        (WM_DESTROYCLIPBOARD) never hang waiting for us."""
+        ct, wt = self.ct, self.wt
+        u = self.u32
+        u.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                      ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                                      wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u.CreateWindowExW.restype = wt.HWND
+        u.GetMessageW.argtypes = [ct.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+        u.TranslateMessage.argtypes = [ct.POINTER(wt.MSG)]
+        u.DispatchMessageW.argtypes = [ct.POINTER(wt.MSG)]
+        result, ready = {}, threading.Event()
+
+        def run():
+            # "STATIC" is a built-in window class, so no window procedure is needed.
+            hwnd = u.CreateWindowExW(0, "STATIC", "clipsync", 0, 0, 0, 0, 0,
+                                     wt.HWND(-3), None, None, None)  # HWND_MESSAGE
+            result["hwnd"] = hwnd
+            result["err"] = ct.get_last_error()
+            ready.set()
+            if not hwnd:
+                return
+            msg = wt.MSG()
+            while u.GetMessageW(ct.byref(msg), None, 0, 0) > 0:
+                u.TranslateMessage(ct.byref(msg))
+                u.DispatchMessageW(ct.byref(msg))
+
+        threading.Thread(target=run, name="clipboard-owner", daemon=True).start()
+        ready.wait(5)
+        if not result.get("hwnd"):
+            logging.warning("Could not create clipboard window (error %s); "
+                            "using a clipboard without owner", result.get("err"))
+            return None
+        return result["hwnd"]
 
     def _open(self):
         # Another program (Office, Snipping Tool, clipboard history, ...) may
         # hold the clipboard for a while; give it up to ~3 seconds.
         for _ in range(60):
-            if self.u32.OpenClipboard(None):
+            if self.u32.OpenClipboard(self.hwnd):
                 return True
             time.sleep(0.05)
         return False
+
+    def _holder(self):
+        """Name of the program that has the clipboard open, for log messages."""
+        ct, wt = self.ct, self.wt
+        try:
+            u, k = self.u32, self.k32
+            u.GetOpenClipboardWindow.restype = wt.HWND
+            u.GetWindowThreadProcessId.argtypes = [wt.HWND, ct.POINTER(wt.DWORD)]
+            k.OpenProcess.restype = wt.HANDLE
+            k.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
+                                                     ct.POINTER(wt.DWORD)]
+            k.CloseHandle.argtypes = [wt.HANDLE]
+            hwnd = u.GetOpenClipboardWindow()
+            if not hwnd:
+                return "unknown program (no window)"
+            pid = wt.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ct.byref(pid))
+            if pid.value == os.getpid():
+                return "clipsync itself"
+            h = k.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+            if not h:
+                return f"process {pid.value}"
+            try:
+                buf, n = ct.create_unicode_buffer(260), wt.DWORD(260)
+                if k.QueryFullProcessImageNameW(h, 0, buf, ct.byref(n)):
+                    return f"{os.path.basename(buf.value)} (pid {pid.value})"
+                return f"process {pid.value}"
+            finally:
+                k.CloseHandle(h)
+        except Exception as e:
+            return f"unknown ({e})"
 
     def changed(self):
         seq = self.u32.GetClipboardSequenceNumber()
@@ -564,19 +638,37 @@ class WindowsClipboard:
             drop = struct.pack("<IiiII", 20, 0, 0, 0, 1) + files.encode("utf-16-le")
             formats = [(self.CF_HDROP, drop), (self.cf_effect, struct.pack("<I", 1))]
 
-        if not self._open():
-            raise OSError("Cannot open clipboard")
-        try:
-            self.u32.EmptyClipboard()
-            for fmt, data in formats:
-                h = self.k32.GlobalAlloc(self.GMEM_MOVEABLE, len(data))
-                p = self.k32.GlobalLock(h)
-                self.ct.memmove(p, data, len(data))
-                self.k32.GlobalUnlock(h)
-                if not self.u32.SetClipboardData(fmt, h):
-                    self.k32.GlobalFree(h)
-        finally:
-            self.u32.CloseClipboard()
+        last_err = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.2)
+            if not self._open():
+                raise OSError(f"Cannot open clipboard: held by {self._holder()}")
+            try:
+                if not self.u32.EmptyClipboard():
+                    last_err = f"EmptyClipboard failed (error {self.ct.get_last_error()})"
+                    continue
+                ok = 0
+                for fmt, data in formats:
+                    h = self.k32.GlobalAlloc(self.GMEM_MOVEABLE, len(data))
+                    if not h:
+                        last_err = f"GlobalAlloc failed (error {self.ct.get_last_error()})"
+                        continue
+                    p = self.k32.GlobalLock(h)
+                    self.ct.memmove(p, data, len(data))
+                    self.k32.GlobalUnlock(h)
+                    if self.u32.SetClipboardData(fmt, h):
+                        ok += 1
+                    else:
+                        last_err = f"SetClipboardData failed (error {self.ct.get_last_error()})"
+                        self.k32.GlobalFree(h)
+                # The first format is the important one (text, PNG, file list).
+                if ok and self.u32.IsClipboardFormatAvailable(formats[0][0]):
+                    return
+            finally:
+                self.u32.CloseClipboard()
+            logging.debug("Writing clipboard, attempt %d: %s", attempt + 1, last_err)
+        raise OSError(f"Writing clipboard failed: {last_err}")
 
     def _png_to_dib(self, png):
         """Decode PNG with GDI+ (built into Windows) into a 32-bit CF_DIB."""
@@ -941,8 +1033,11 @@ class ClipSync:
             # Read back what is actually on the clipboard now, so we don't
             # immediately send it back.
             back = self._safe_read()
+            if back is None:
+                logging.warning("Clipboard is empty after writing %s", clip.describe())
             self.last_sig = back.sig() if back else clip.sig()
-            self.remember(back or clip)
+            if back:
+                self.remember(back)
 
     # -- sending ---------------------------------------------------------- #
 
@@ -1082,8 +1177,11 @@ def run_tray(app):
                  for c in list(app.history) if c.available()]
         return items or [pystray.MenuItem("Empty", None, enabled=False)]
 
+    quitting = threading.Event()
+
     def quit_app(icon, _item):
         logging.info("clipsync quit via tray icon")
+        quitting.set()
         icon.stop()
 
     menu = pystray.Menu(
@@ -1102,13 +1200,17 @@ def run_tray(app):
         icon.visible = True
         state = None
         while True:
-            names, event = tuple(app.peer_names()), app.last_event
-            if (names, event, app.history_version) != state:
-                if state is None or bool(names) != bool(state[0]):
-                    icon.icon = tray_icon_image(bool(names))
-                icon.title = "clipsync: " + (", ".join(names) if names else "no devices")
-                icon.update_menu()
-                state = (names, event, app.history_version)
+            try:
+                names, event = tuple(app.peer_names()), app.last_event
+                if (names, event, app.history_version) != state:
+                    if state is None or bool(names) != bool(state[0]):
+                        icon.icon = tray_icon_image(bool(names))
+                    icon.title = "clipsync: " + (", ".join(names) if names else "no devices")
+                    icon.update_menu()
+                    state = (names, event, app.history_version)
+            except Exception:
+                logging.exception("Updating tray icon failed")
+                state = None
             time.sleep(2)
 
     ctrl_handler = None
@@ -1120,16 +1222,24 @@ def run_tray(app):
         @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
         def ctrl_handler(_event):
             logging.info("clipsync quit (Ctrl+C)")
+            quitting.set()
             icon.stop()
             return 1
 
         ctypes.windll.kernel32.SetConsoleCtrlHandler(ctrl_handler, True)
     try:
         icon.run(setup=lambda ic: threading.Thread(target=refresh, args=(ic,), daemon=True).start())
+    except Exception:
+        logging.exception("Tray icon failed")
     finally:
         if ctrl_handler:
             ctypes.windll.kernel32.SetConsoleCtrlHandler(ctrl_handler, False)
-    return True
+    if quitting.is_set():
+        return True
+    # The icon's message loop ended without the user asking (for example after
+    # sleep or an Explorer restart). Keep syncing instead of exiting silently.
+    logging.warning("Tray icon stopped unexpectedly; clipsync keeps running without it")
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -1214,6 +1324,15 @@ def main():
         handlers.append(logging.StreamHandler())
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
+    # Under pythonw (autostart on Windows) there is no stderr, so uncaught
+    # errors would vanish without a trace. Send them to the log instead.
+    sys.excepthook = lambda *exc: logging.critical("Unhandled error", exc_info=exc)
+    threading.excepthook = lambda a: logging.critical(
+        "Unhandled error in thread %s", a.thread.name if a.thread else "?",
+        exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+    logging.debug("Python %s, %s", sys.version.split()[0], sys.executable)
+    # No such line in the log means the process was killed from outside.
+    atexit.register(logging.info, "clipsync stopped")
     app = ClipSync(cfg)
     app.start()
     if args.no_tray or not run_tray(app):
